@@ -31,7 +31,14 @@ MAKEFLAGS += --no-print-directory
 .DEFAULT_GOAL := help
 
 # Optional overrides: make dev PORT=9000 HOST=0.0.0.0 OPEN=1
-SERVE_FLAGS := --tunnel
+# A quick Cloudflare tunnel is on by default and prints a pairing QR. Tunnel
+# mode also enables PAM-authenticated unlock and terminal access over its HTTPS
+# URL. Its hostname is new every restart, so rescan rather than reusing an old
+# QR. Opt out with NO_TUNNEL=1.
+SERVE_FLAGS :=
+ifndef NO_TUNNEL
+SERVE_FLAGS += --tunnel --require-pairing --allow-password-unlock --allow-terminal
+endif
 ifdef HOST
 SERVE_FLAGS += --host $(HOST)
 endif
@@ -55,9 +62,11 @@ help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "    \033[36m%-12s\033[0m %s\n", $$1, $$2}'
 	@echo ""
-	@echo "  Options:  HOST=0.0.0.0  PORT=9000  NO_TOKEN=1  OPEN=1  ARGS=\"...\""
+	@echo "  Options:  HOST=0.0.0.0  PORT=9000  NO_TOKEN=1  OPEN=1  NO_TUNNEL=1  ARGS=\"...\""
 	@echo "            SKIP_SYSTEM=1 (no package install)  YES=1 (never prompt)"
 	@echo "  Example:  make dev PORT=9000"
+	@echo "  Tunnel, pairing, password unlock, and terminal are on by default; each restart"
+	@echo "  gets a new tunnel hostname, so rescan rather than reuse an old QR."
 	@echo ""
 
 # --- the main one ------------------------------------------------------------
@@ -119,9 +128,9 @@ $(PY):
 # Re-runs only when pyproject.toml changes, so `make dev` stays fast.
 # The dbus extra is deliberately not installed here -- see the note above.
 $(STAMP): $(ROOT)/pyproject.toml | $(PY)
-	@echo "→ installing voicetalk (editable) + qr, youtube, wayland, dev extras"
+	@echo "→ installing voicetalk (editable) + qr, youtube, wayland, unlock, dev extras"
 	@$(PIP) install --quiet --upgrade pip setuptools wheel
-	@$(PIP) install --quiet --editable "$(ROOT)[qr,youtube,wayland,dev]"
+	@$(PIP) install --quiet --editable "$(ROOT)[qr,youtube,wayland,unlock,dev]"
 	@$(PY) -c 'import dbus' 2>/dev/null \
 		|| { echo ""; \
 		     echo "  ⚠ python-dbus is not importable — media players and window"; \

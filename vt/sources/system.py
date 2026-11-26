@@ -9,6 +9,7 @@ Reboot and shutdown are `confirm` actions: a mis-heard word should not be able
 to take the machine down mid-sentence.
 """
 
+import os
 import subprocess
 
 from vt.model import Target, Action
@@ -23,6 +24,11 @@ except ImportError:
 LOGIN1 = "org.freedesktop.login1"
 LOGIN1_PATH = "/org/freedesktop/login1"
 LOGIN1_MANAGER = "org.freedesktop.login1.Manager"
+LOGIN1_SESSION = "org.freedesktop.login1.Session"
+
+SCREENSAVER = "org.gnome.ScreenSaver"
+SCREENSAVER_PATH = "/org/gnome/ScreenSaver"
+SCREENSAVER_IFACE = "org.gnome.ScreenSaver"
 
 UPOWER = "org.freedesktop.UPower"
 UPOWER_DISPLAY_DEVICE = "/org/freedesktop/UPower/devices/DisplayDevice"
@@ -232,11 +238,104 @@ def _timer_targets() -> list:
     return rows
 
 
+def _login1_graphical_session() -> dict | None:
+    """The active local graphical login session owned by this process' user."""
+    if dbus is None:
+        return None
+    try:
+        bus = dbus.SystemBus()
+        obj = bus.get_object(LOGIN1, LOGIN1_PATH, introspect=False)
+        manager = dbus.Interface(obj, LOGIN1_MANAGER)
+        for entry in manager.ListSessions(timeout=5):
+            session_id, uid, path = str(entry[0]), int(entry[1]), str(entry[4])
+            if uid != os.getuid():
+                continue
+            session_obj = bus.get_object(LOGIN1, path, introspect=False)
+            props = dbus.Interface(session_obj, PROPS_IFACE).GetAll(
+                LOGIN1_SESSION, timeout=5
+            )
+            if (
+                bool(props.get("Active"))
+                and not bool(props.get("Remote"))
+                and str(props.get("Class", "")) == "user"
+                and str(props.get("Type", "")).lower() in ("wayland", "x11")
+                and bool(props.get("CanLock", True))
+            ):
+                return {"id": session_id, "path": path, "props": props}
+    except Exception:
+        pass
+    return None
+
+
+def _loginctl_graphical_session() -> dict | None:
+    """Command-line fallback for callers outside a logind session themselves."""
+    try:
+        listed = subprocess.run(
+            ["loginctl", "list-sessions", "--no-legend", "--no-pager"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if listed.returncode != 0:
+            return None
+        for line in listed.stdout.splitlines():
+            fields = line.split()
+            if not fields:
+                continue
+            session_id = fields[0]
+            shown = subprocess.run(
+                [
+                    "loginctl", "show-session", session_id,
+                    "-p", "User", "-p", "Active", "-p", "Remote",
+                    "-p", "Class", "-p", "Type", "-p", "CanLock",
+                ],
+                capture_output=True, text=True, timeout=5,
+            )
+            if shown.returncode != 0:
+                continue
+            props = {}
+            for item in shown.stdout.splitlines():
+                key, sep, value = item.partition("=")
+                if sep:
+                    props[key] = value
+            if (
+                props.get("User") == str(os.getuid())
+                and props.get("Active") == "yes"
+                and props.get("Remote") != "yes"
+                and props.get("Class") == "user"
+                and props.get("Type", "").lower() in ("wayland", "x11")
+                and props.get("CanLock", "yes") == "yes"
+            ):
+                return {"id": session_id, "path": "", "props": props}
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def screen_locked() -> bool | None:
+    """Current screen-lock state, or None when neither desktop can report it."""
+    if dbus is not None:
+        try:
+            bus = dbus.SessionBus()
+            obj = bus.get_object(SCREENSAVER, SCREENSAVER_PATH, introspect=False)
+            active = dbus.Interface(obj, SCREENSAVER_IFACE).GetActive(timeout=5)
+            return bool(active)
+        except Exception:
+            pass
+        session = _login1_graphical_session()
+        if session is not None and "LockedHint" in session["props"]:
+            return bool(session["props"]["LockedHint"])
+    return None
+
+
 def get_system_targets() -> list[Target]:
     """Power, backlight and do-not-disturb controls."""
     targets = []
 
     battery = battery_summary()
+    locked = screen_locked() is True
+    lock_action = (
+        Action(id="unlock", label="Unlock screen", kind="password")
+        if locked else Action(id="lock", label="Lock screen")
+    )
     targets.append(Target(
         id="system:power",
         kind="system",
@@ -245,7 +344,7 @@ def get_system_targets() -> list[Target]:
         icon="⏻",
         status=battery.split(" · ")[0] if battery else "ready",
         actions=[
-            Action(id="lock", label="Lock screen"),
+            lock_action,
             Action(id="awake_off" if _awake_cookie is not None else "awake_on",
                    label="Let it sleep" if _awake_cookie is not None else "Keep awake"),
             Action(id="suspend", label="Suspend"),
@@ -343,13 +442,18 @@ def _lock() -> dict:
     if dbus is not None:
         try:
             bus = dbus.SessionBus()
-            obj = bus.get_object("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", introspect=False)
-            dbus.Interface(obj, "org.gnome.ScreenSaver").Lock(timeout=5)
+            obj = bus.get_object(SCREENSAVER, SCREENSAVER_PATH, introspect=False)
+            dbus.Interface(obj, SCREENSAVER_IFACE).Lock(timeout=5)
             return {"ok": True, "message": "Screen locked"}
         except Exception:
             pass
+    session = _login1_graphical_session() or _loginctl_graphical_session()
+    if session is None:
+        return {"ok": False, "message": "No active local graphical session was found"}
     try:
-        result = subprocess.run(["loginctl", "lock-session"], capture_output=True, timeout=5)
+        result = subprocess.run(
+            ["loginctl", "lock-session", session["id"]], capture_output=True, timeout=5
+        )
         if result.returncode == 0:
             return {"ok": True, "message": "Screen locked"}
         return {"ok": False, "message": "loginctl could not lock the session"}
@@ -357,6 +461,54 @@ def _lock() -> dict:
         return {"ok": False, "message": "No screensaver on the bus and loginctl is not installed"}
     except Exception as e:
         return {"ok": False, "message": f"Error: {e}"}
+
+
+def request_unlock() -> dict:
+    """Ask the desktop to unlock after the caller has authenticated with PAM.
+
+    This function intentionally performs no authentication and is not routed
+    through ``execute()``. Only the dedicated password endpoint may call it.
+    """
+    if dbus is not None:
+        try:
+            bus = dbus.SessionBus()
+            obj = bus.get_object(SCREENSAVER, SCREENSAVER_PATH, introspect=False)
+            dbus.Interface(obj, SCREENSAVER_IFACE).SetActive(
+                dbus.Boolean(False), timeout=5
+            )
+            return {"ok": True, "message": "Unlock requested"}
+        except Exception:
+            pass
+
+        session = _login1_graphical_session()
+        if session is not None:
+            try:
+                bus = dbus.SystemBus()
+                obj = bus.get_object(LOGIN1, LOGIN1_PATH, introspect=False)
+                dbus.Interface(obj, LOGIN1_MANAGER).UnlockSession(
+                    dbus.String(session["id"]), timeout=5
+                )
+                return {"ok": True, "message": "Unlock requested"}
+            except Exception:
+                pass
+    else:
+        session = None
+
+    session = session or _loginctl_graphical_session()
+    if session is None:
+        return {"ok": False, "message": "No active local graphical session was found"}
+    try:
+        result = subprocess.run(
+            ["loginctl", "unlock-session", session["id"]],
+            capture_output=True, timeout=5,
+        )
+        if result.returncode == 0:
+            return {"ok": True, "message": "Unlock requested"}
+        return {"ok": False, "message": "The desktop did not accept the unlock request"}
+    except FileNotFoundError:
+        return {"ok": False, "message": "loginctl is not installed"}
+    except Exception as e:
+        return {"ok": False, "message": f"Unlock request failed: {e}"}
 
 
 def _step_brightness(up: bool) -> dict:

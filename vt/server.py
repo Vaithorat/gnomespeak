@@ -14,6 +14,7 @@ because the URL is not a credential off-network.
 """
 
 import asyncio
+import json
 import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -29,9 +30,11 @@ from vt.auth import (
     DEFAULT_SCOPE,
     AuthError,
     AuthManager,
+    RateLimiter,
     capability_for,
     clean_name,
     format_code,
+    is_loopback_ip,
     is_private_ip,
     resolve_client_ip,
     scope_allows,
@@ -44,6 +47,8 @@ from vt.sources.apps import get_installed_targets
 from vt.sources.youtube import related_videos, search as search_youtube
 from vt.state import get_snapshot, snapshot_order
 from vt.model import Snapshot
+from vt import pam_unlock
+from vt.terminal import PtyTerminal
 
 try:
     import qrcode
@@ -165,6 +170,17 @@ async def security_headers_middleware(request: web.Request, handler):
 # collection itself is most.
 ACTION_SETTLE = 0.10
 
+# Password attempts are deliberately much tighter than random device secrets.
+# PAM still sees every accepted attempt, so its own delay/lockout policy remains
+# authoritative too.
+UNLOCK_BODY_MAX = 4096
+UNLOCK_BODY_TIMEOUT = 5.0
+UNLOCK_DEVICE_LIMIT = 3
+UNLOCK_IP_LIMIT = 5
+UNLOCK_GLOBAL_LIMIT = 20
+LIVE_INPUT_REPLY_LIMIT = 32
+TERMINAL_SESSION_LIMIT = 2
+
 
 class VoiceTalkServer:
     """HTTP server for the VoiceTalk web remote."""
@@ -185,6 +201,8 @@ class VoiceTalkServer:
         codes_path=None,
         push_path=None,
         tls: bool = False,
+        allow_password_unlock: bool = False,
+        allow_terminal: bool = False,
     ):
         self.host = host
         self.port = port
@@ -193,6 +211,12 @@ class VoiceTalkServer:
         # hop between the phone and the PC on the same Wi-Fi.
         self.tls = tls
         self.tls_info: dict = {}
+        self.allow_password_unlock = bool(allow_password_unlock)
+        self.allow_terminal = bool(allow_terminal)
+        if self.allow_password_unlock:
+            ready, reason = pam_unlock.readiness()
+            if not ready:
+                raise RuntimeError(reason)
         # "" explicitly disables auth (--no-token); None means "generate one".
         self.token = "" if token == "" else (token or secrets.token_urlsafe(16))
         self.public_url = public_url.rstrip("/")
@@ -211,11 +235,21 @@ class VoiceTalkServer:
         # the last snapshot it published and no timers of its own.
         self.live = LiveHub()
         self.tickets = TicketStore()
+        # Terminal tickets cannot be redeemed on the ordinary live socket (or
+        # vice versa). A terminal is account-level execution, not another live
+        # control message.
+        self.terminal_tickets = TicketStore()
+        self._terminal_sessions: dict = {}
         self.phones = PhoneRegistry()
         # Where to reach a phone whose page is closed, and which phones do not
         # need it right now because they are looking at the page.
         self.push_subscriptions = SubscriptionStore(push_path)
         self._connected_devices: set = set()
+        # One coalesced pointer/scroll bucket per live connection. Without
+        # backpressure a phone can enqueue motion at 20 Hz while the serialized
+        # D-Bus worker is busy; the stale queue then keeps moving the pointer
+        # and delaying the rest of the server after the gesture has ended.
+        self._live_input_pending: dict = {}
         # Set by anything that just changed the desktop, so the collector runs
         # then rather than at the end of its second. Created lazily-free: an
         # Event binds to no loop until it is awaited, so building the server
@@ -250,6 +284,20 @@ class VoiceTalkServer:
         # collection that is already running. Anything that talks to D-Bus
         # stays on the single worker above, because that connection is shared.
         self._fast_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vt-fast")
+        # PAM can intentionally delay failed attempts. Keep that delay away from
+        # the D-Bus worker that feeds snapshots, while still allowing only one
+        # password verification at a time.
+        self._auth_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vt-auth")
+        self._unlock_attempt = asyncio.Lock()
+        self._unlock_device_limiter = RateLimiter(
+            limit=UNLOCK_DEVICE_LIMIT, window=900.0, lockout=900.0
+        )
+        self._unlock_ip_limiter = RateLimiter(
+            limit=UNLOCK_IP_LIMIT, window=900.0, lockout=900.0
+        )
+        self._unlock_global_limiter = RateLimiter(
+            limit=UNLOCK_GLOBAL_LIMIT, window=3600.0, lockout=900.0
+        )
         self._refresh_task: Optional[asyncio.Task] = None
 
     # --- auth ---------------------------------------------------------------
@@ -264,6 +312,49 @@ class VoiceTalkServer:
     def _needs_pairing(self, remote: bool) -> bool:
         """Whether this caller's only route in is to pair a device."""
         return self.auth.require_pairing or remote
+
+    def _secure_request(self, request: web.Request) -> bool:
+        """TLS directly, or HTTPS attested by a trusted loopback proxy."""
+        if request.secure:
+            return True
+        proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+        return (
+            proto == "https"
+            and self.auth.trust_proxy
+            and is_loopback_ip(request.remote or "")
+        )
+
+    def _password_unlock_info(self, request: web.Request, principal: dict) -> dict:
+        """Per-request eligibility used by the UI; the endpoint rechecks it."""
+        if not self.allow_password_unlock:
+            return {"enabled": False, "available": False,
+                    "reason": "Password unlock is not enabled on this PC."}
+        if principal.get("kind") != "device":
+            return {"enabled": True, "available": False,
+                    "reason": "Pair this browser before unlocking."}
+        if not scope_allows(principal.get("scope", DEFAULT_SCOPE), "power"):
+            return {"enabled": True, "available": False,
+                    "reason": "This device does not have power access."}
+        if not self._secure_request(request):
+            return {"enabled": True, "available": False,
+                    "reason": "Password unlock requires HTTPS."}
+        return {"enabled": True, "available": True, "reason": ""}
+
+    def _terminal_info(self, request: web.Request, principal: dict) -> dict:
+        """Per-request terminal eligibility; ticket and socket recheck it."""
+        if not self.allow_terminal:
+            return {"enabled": False, "available": False,
+                    "reason": "Terminal access is not enabled on this PC."}
+        if principal.get("kind") != "device":
+            return {"enabled": True, "available": False,
+                    "reason": "Pair this browser before opening a terminal."}
+        if not scope_allows(principal.get("scope", DEFAULT_SCOPE), "terminal"):
+            return {"enabled": True, "available": False,
+                    "reason": "This device does not have terminal access."}
+        if not self._secure_request(request):
+            return {"enabled": True, "available": False,
+                    "reason": "Terminal access requires HTTPS."}
+        return {"enabled": True, "available": True, "reason": ""}
 
     def _unauthorized(self, remote: bool) -> web.Response:
         return web.json_response(
@@ -688,6 +779,8 @@ class VoiceTalkServer:
                 "name": principal["name"],
                 "remote": remote,
                 "device_count": len(self.auth.devices),
+                "password_unlock": self._password_unlock_info(request, principal),
+                "terminal": self._terminal_info(request, principal),
             })
         return web.json_response({
             "authenticated": False,
@@ -1566,6 +1659,158 @@ class VoiceTalkServer:
         ticket = self.tickets.issue(principal)
         return web.json_response({"ok": True, "ticket": ticket, "expires_in": int(TICKET_TTL)})
 
+    async def handle_api_terminal_ticket(self, request: web.Request) -> web.Response:
+        """Issue a terminal-only, single-use WebSocket ticket."""
+        principal, error = self._authorize(request)
+        if error is not None:
+            return error
+        eligibility = self._terminal_info(request, principal)
+        if not eligibility["available"]:
+            self.auth.audit.record(
+                "terminal.reject", ip=principal["ip"], who=principal["name"],
+                device=principal["id"], reason=eligibility["reason"],
+            )
+            return web.json_response(
+                {"ok": False, "error": "terminal_unavailable",
+                 "message": eligibility["reason"]},
+                status=403,
+            )
+        ticket = self.terminal_tickets.issue(principal)
+        return web.json_response(
+            {"ok": True, "ticket": ticket, "expires_in": int(TICKET_TTL)}
+        )
+
+    async def handle_terminal_ws(self, request: web.Request):
+        """One authenticated interactive PTY, isolated from the live channel."""
+        principal = self.terminal_tickets.redeem(request.query.get("ticket", ""))
+        ip, remote = self._client(request)
+        if principal is None:
+            self.auth.audit.record("terminal.reject", reason="bad_ticket", ip=ip)
+            return self._unauthorized(remote)
+        if principal.get("ip") != ip:
+            self.auth.audit.record(
+                "terminal.reject", reason="ticket_ip_mismatch", ip=ip,
+                device=principal.get("id", ""),
+            )
+            return self._unauthorized(remote)
+
+        eligibility = self._terminal_info(request, principal)
+        if not eligibility["available"]:
+            self.auth.audit.record(
+                "terminal.reject", ip=principal["ip"], who=principal["name"],
+                device=principal["id"], reason=eligibility["reason"],
+            )
+            return web.json_response(
+                {"ok": False, "error": "terminal_unavailable",
+                 "message": eligibility["reason"]},
+                status=403,
+            )
+
+        device = principal["id"]
+        if device in self._terminal_sessions:
+            return web.json_response(
+                {"ok": False, "error": "terminal_active",
+                 "message": "This device already has an open terminal."},
+                status=409,
+            )
+        if len(self._terminal_sessions) >= TERMINAL_SESSION_LIMIT:
+            return web.json_response(
+                {"ok": False, "error": "terminal_busy",
+                 "message": "The PC already has the maximum number of terminals open."},
+                status=503,
+            )
+
+        terminal = PtyTerminal(
+            cols=request.query.get("cols", 80),
+            rows=request.query.get("rows", 24),
+        )
+        # Reserve the slot before starting the PTY. Starting yields to the event
+        # loop, so without this reservation two handshakes from one device (or a
+        # third global session) can both pass the limits and launch shells.
+        session = {"ws": None, "terminal": terminal}
+        self._terminal_sessions[device] = session
+        try:
+            await terminal.start()
+        except Exception:
+            await terminal.close()
+            if self._terminal_sessions.get(device) is session:
+                self._terminal_sessions.pop(device, None)
+            self.auth.audit.record(
+                "terminal.error", ip=principal["ip"], who=principal["name"],
+                device=device, stage="start",
+            )
+            return web.json_response(
+                {"ok": False, "error": "terminal_start",
+                 "message": "Could not start a terminal."},
+                status=503,
+            )
+
+        ws = web.WebSocketResponse(heartbeat=30.0, max_msg_size=8192)
+        try:
+            await ws.prepare(request)
+        except Exception:
+            await terminal.close()
+            if self._terminal_sessions.get(device) is session:
+                self._terminal_sessions.pop(device, None)
+            raise
+        session["ws"] = ws
+        self.auth.audit.record(
+            "terminal.open", ip=principal["ip"], who=principal["name"], device=device
+        )
+
+        async def send_output():
+            while True:
+                chunk = await terminal.read()
+                if chunk is None:
+                    break
+                await ws.send_bytes(chunk)
+            await ws.close()
+
+        output_task = asyncio.create_task(send_output())
+        try:
+            async for message in ws:
+                if message.type != WSMsgType.TEXT:
+                    continue
+                try:
+                    data = message.json()
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                kind = str(data.get("type") or "")
+                if kind == "input":
+                    if not await terminal.write(str(data.get("data") or "")):
+                        await ws.send_json(
+                            {"type": "error", "message": "Terminal input was rejected."}
+                        )
+                elif kind == "interrupt":
+                    await terminal.interrupt()
+                elif kind == "resize":
+                    terminal.resize(data.get("cols"), data.get("rows"))
+                elif kind == "ping":
+                    await ws.send_json({"type": "pong"})
+        finally:
+            output_task.cancel()
+            await asyncio.gather(output_task, return_exceptions=True)
+            await terminal.close()
+            current = self._terminal_sessions.get(device)
+            if current and current.get("ws") is ws:
+                self._terminal_sessions.pop(device, None)
+            self.auth.audit.record(
+                "terminal.close", ip=principal["ip"], who=principal["name"],
+                device=device,
+            )
+        return ws
+
+    async def _shutdown_terminals(self, _app=None) -> None:
+        """Close all shells before the HTTP runner and event loop disappear."""
+        sessions = list(self._terminal_sessions.values())
+        self._terminal_sessions.clear()
+        for session in sessions:
+            if session["ws"] is not None:
+                await session["ws"].close()
+            await session["terminal"].close()
+
     async def handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         """GET /ws — the live channel: snapshot patches out, input in."""
         principal = self.tickets.redeem(request.query.get("ticket", ""))
@@ -1595,6 +1840,7 @@ class VoiceTalkServer:
                 if isinstance(data, dict):
                     await self._handle_live_message(ws, data, principal)
         finally:
+            await self._stop_live_input(ws)
             self.live.remove(ws)
             # A phone that closed the tab is not a phone whose battery the PC
             # still knows -- and is now a phone that wants push again.
@@ -1670,6 +1916,9 @@ class VoiceTalkServer:
         from vt.sources.remote_input import execute as execute_input
 
         op = str(data.get("op") or "")
+        if op in ("move", "scroll"):
+            await self._queue_live_input(ws, op, data)
+            return
         result = await self._run_blocking(execute_input, op, data)
         # Same rule as /api/input: motion is not worth a log line each, what was
         # typed is. Keeping the two paths identical is what stops the socket
@@ -1684,6 +1933,79 @@ class VoiceTalkServer:
             )
         if data.get("id") is not None:
             await ws.send_json({"type": "input_result", "id": data["id"], **result})
+
+    async def _queue_live_input(self, ws, op: str, data: dict) -> None:
+        """Coalesce pointer deltas while one D-Bus call is already pending."""
+        from vt.sources.remote_input import MAX_STEP, _clamp
+
+        state = self._live_input_pending.setdefault(ws, {
+            "move": {"dx": 0, "dy": 0, "queued": False, "ids": []},
+            "scroll": {"dx": 0, "dy": 0, "queued": False, "ids": []},
+            "task": None,
+        })
+        bucket = state[op]
+        bucket["dx"] = _clamp(bucket["dx"] + _clamp(data.get("dx")), MAX_STEP)
+        bucket["dy"] = _clamp(bucket["dy"] + _clamp(data.get("dy")), MAX_STEP)
+        bucket["queued"] = True
+
+        message_id = data.get("id")
+        if message_id is not None:
+            if len(bucket["ids"]) < LIVE_INPUT_REPLY_LIMIT:
+                bucket["ids"].append(message_id)
+            else:
+                await ws.send_json({
+                    "type": "input_result", "id": message_id, "ok": False,
+                    "message": "Too many pointer updates are pending.",
+                })
+
+        task = state.get("task")
+        if task is None or task.done():
+            state["task"] = asyncio.create_task(self._drain_live_input(ws))
+
+    async def _drain_live_input(self, ws) -> None:
+        """Run at most one motion call, plus one coalesced pending call."""
+        from vt.sources.remote_input import execute as execute_input
+
+        try:
+            while True:
+                state = self._live_input_pending.get(ws)
+                if state is None:
+                    return
+                op = next(
+                    (name for name in ("move", "scroll") if state[name]["queued"]),
+                    None,
+                )
+                if op is None:
+                    return
+                bucket = state[op]
+                payload = {"op": op, "dx": bucket["dx"], "dy": bucket["dy"]}
+                reply_ids = bucket["ids"]
+                state[op] = {"dx": 0, "dy": 0, "queued": False, "ids": []}
+                try:
+                    result = await self._run_blocking(execute_input, op, payload)
+                except Exception:
+                    result = {"ok": False, "message": "Input failed"}
+                for message_id in reply_ids:
+                    if ws.closed:
+                        return
+                    try:
+                        await ws.send_json({
+                            "type": "input_result", "id": message_id, **result,
+                        })
+                    except (ConnectionError, RuntimeError):
+                        return
+        finally:
+            state = self._live_input_pending.get(ws)
+            if state is not None:
+                state["task"] = None
+
+    async def _stop_live_input(self, ws) -> None:
+        """Drop any stale gesture when its phone disconnects."""
+        state = self._live_input_pending.pop(ws, None)
+        task = state.get("task") if state else None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def handle_api_do(self, request: web.Request) -> web.Response:
         """POST /api/do — execute an action."""
@@ -1716,6 +2038,19 @@ class VoiceTalkServer:
         if refused is not None:
             return refused
 
+        # Unlock is a credential exchange, not an action value. Keeping this
+        # rejection here as well as in the source dispatcher prevents an old or
+        # malicious client from finding a passwordless route around /api/unlock.
+        if str(target_id) == "system:power" and str(action_id) == "unlock":
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "password_required",
+                    "message": "Use the password unlock prompt.",
+                },
+                status=403,
+            )
+
         result = await self._run_blocking(execute_action, target_id, action_id, value)
         # The phone that pressed this is watching for the result on the live
         # channel; waiting out the rest of the collector's second is what makes
@@ -1740,6 +2075,147 @@ class VoiceTalkServer:
             ok=bool(result.get("ok")),
         )
         return web.json_response(result)
+
+    async def _read_unlock_password(self, request: web.Request) -> str | None:
+        """Read one tiny JSON body without allowing chunked uploads past the cap."""
+        if request.content_type != "application/json":
+            return None
+        if request.content_length is not None and request.content_length > UNLOCK_BODY_MAX:
+            return None
+        body = bytearray()
+        try:
+            while True:
+                chunk = await request.content.readany()
+                if not chunk:
+                    break
+                body.extend(chunk)
+                if len(body) > UNLOCK_BODY_MAX:
+                    return None
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except (UnicodeError, ValueError):
+                return None
+            if not isinstance(data, dict) or set(data) != {"password"}:
+                return None
+            password = data.get("password")
+            if not isinstance(password, str) or not password or "\x00" in password:
+                return None
+            if len(password.encode("utf-8")) > pam_unlock.MAX_PASSWORD_BYTES:
+                return None
+            return password
+        finally:
+            # The decoded string cannot be reliably zeroized in Python, but the
+            # mutable request-body copy need not retain the credential.
+            body[:] = b"\x00" * len(body)
+
+    async def handle_api_unlock(self, request: web.Request) -> web.Response:
+        """POST /api/unlock — verify this account's password, then request unlock."""
+        principal, error = self._authorize(request)
+        if error is not None:
+            return error
+        if not self.allow_password_unlock:
+            return web.json_response(
+                {"ok": False, "error": "disabled",
+                 "message": "Password unlock is not enabled on this PC."},
+                status=403,
+            )
+        if principal.get("kind") != "device":
+            return web.json_response(
+                {"ok": False, "error": "paired_device_required",
+                 "message": "A paired device is required to unlock."},
+                status=403,
+            )
+        refused = self._forbidden(principal, "power")
+        if refused is not None:
+            return refused
+        if not self._secure_request(request):
+            return web.json_response(
+                {"ok": False, "error": "https_required",
+                 "message": "Password unlock requires HTTPS."},
+                status=403,
+            )
+        from vt.sources.system import screen_locked
+
+        locked = await self._run_blocking(screen_locked)
+        if locked is not True:
+            return web.json_response(
+                {"ok": False, "error": "not_locked",
+                 "message": "The screen is not locked or its lock state is unavailable."},
+                status=409,
+            )
+
+        device_key = f"unlock-device:{principal['id']}"
+        ip_key = f"unlock-ip:{principal['ip']}"
+        limiters = (
+            (device_key, self._unlock_device_limiter),
+            (ip_key, self._unlock_ip_limiter),
+            ("unlock:*", self._unlock_global_limiter),
+        )
+        wait = max(limiter.retry_after(key) for key, limiter in limiters)
+        if wait > 0:
+            self.auth.audit.record(
+                "unlock.throttled", ip=principal["ip"], who=principal["name"],
+                device=principal["id"], ok=False,
+            )
+            return self._too_many(wait)
+        if self._unlock_attempt.locked():
+            return web.json_response(
+                {"ok": False, "error": "busy",
+                 "message": "Another unlock attempt is in progress."},
+                status=409,
+            )
+
+        async with self._unlock_attempt:
+            try:
+                async with asyncio.timeout(UNLOCK_BODY_TIMEOUT):
+                    password = await self._read_unlock_password(request)
+            except TimeoutError:
+                return web.json_response(
+                    {"ok": False, "error": "invalid_request",
+                     "message": "The password request timed out."},
+                    status=408,
+                )
+            if password is None:
+                return web.json_response(
+                    {"ok": False, "error": "invalid_request",
+                     "message": "A password is required."},
+                    status=400,
+                )
+
+            loop = asyncio.get_running_loop()
+            authenticated = await loop.run_in_executor(
+                self._auth_worker, pam_unlock.authenticate, password
+            )
+            password = None
+            if not authenticated:
+                waits = [
+                    limiter.record_failure(key) for key, limiter in limiters
+                ]
+                self.auth.audit.record(
+                    "unlock.reject", ip=principal["ip"], who=principal["name"],
+                    device=principal["id"], ok=False,
+                )
+                if max(waits) > 0:
+                    return self._too_many(max(waits))
+                return web.json_response(
+                    {"ok": False, "error": "authentication_failed",
+                     "message": "Authentication failed."},
+                    status=403,
+                )
+
+            self._unlock_device_limiter.record_success(device_key)
+            self._unlock_ip_limiter.record_success(ip_key)
+            from vt.sources.system import request_unlock
+
+            result = await self._run_blocking(request_unlock)
+            self.auth.audit.record(
+                "unlock.ok" if result.get("ok") else "unlock.error",
+                ip=principal["ip"], who=principal["name"],
+                device=principal["id"], ok=bool(result.get("ok")),
+            )
+            self._wake_target = "system:power"
+            self._wake.set()
+            return web.json_response(result, status=200 if result.get("ok") else 503)
 
     # --- lifecycle ----------------------------------------------------------
 
@@ -1782,11 +2258,15 @@ class VoiceTalkServer:
         app.router.add_post("/api/files/wallpaper", self.handle_api_file_wallpaper)
         app.router.add_get("/api/files/{name}", self.handle_api_download)
         app.router.add_post("/api/do", self.handle_api_do)
+        app.router.add_post("/api/unlock", self.handle_api_unlock)
         app.router.add_post("/api/ws-ticket", self.handle_api_ws_ticket)
+        app.router.add_post("/api/terminal-ticket", self.handle_api_terminal_ticket)
         app.router.add_get("/ws", self.handle_ws)
+        app.router.add_get("/terminal/ws", self.handle_terminal_ws)
         app.router.add_post("/share", self.handle_share)
         for name in STATIC_ASSETS:
             app.router.add_get(f"/{name}", self.handle_asset)
+        app.on_shutdown.append(self._shutdown_terminals)
         return app
 
     def pairing_url(self, code: str) -> str:
@@ -1980,6 +2460,7 @@ class VoiceTalkServer:
             # than sitting on a socket whose other end has quietly gone.
             await self.live.close_all()
             self._fast_worker.shutdown(wait=False)
+            self._auth_worker.shutdown(wait=False)
             if self._refresh_task:
                 self._refresh_task.cancel()
             if tunnel_task:
@@ -2014,6 +2495,8 @@ def run_server(
     tunnel_name: str = "",
     pair_on_start: bool = False,
     tls: bool = False,
+    allow_password_unlock: bool = False,
+    allow_terminal: bool = False,
 ):
     """Convenience function to run the server."""
     server = VoiceTalkServer(
@@ -2026,6 +2509,8 @@ def run_server(
         tunnel=tunnel,
         tunnel_name=tunnel_name,
         tls=tls,
+        allow_password_unlock=allow_password_unlock,
+        allow_terminal=allow_terminal,
     )
     if pair_on_start:
         server.pending_pair_code = server.auth.codes.issue("startup")

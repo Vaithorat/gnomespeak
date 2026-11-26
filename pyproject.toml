@@ -53,6 +53,9 @@ youtube = ["yt-dlp>=2024.1"]
 # Wayland protocols directly instead. Unlike dbus-python this is a pure wheel,
 # so it needs no system package and installs the same way everywhere.
 wayland = ["pywayland>=0.4,<1"]
+# Remote unlock verifies the current account through GNOME's PAM policy. Kept
+# optional because the feature is security-sensitive and disabled by default.
+unlock = ["pamela>=1.2,<2"]
 # flake8 is here rather than pip-installed by CI alone, so `make lint` runs
 # locally exactly what the build runs.
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "flake8>=7.0"]

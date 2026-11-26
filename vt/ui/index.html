@@ -773,6 +773,21 @@
             color: #fff;
         }
 
+        .password-input {
+            width: 100%;
+            height: 52px;
+            margin-top: 18px;
+            padding: 0 14px;
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            background-color: var(--surface);
+            color: var(--fg);
+            font: inherit;
+        }
+
+        .password-input:focus { outline: none; border-color: var(--accent); }
+        .password-error { color: var(--danger); }
+
         /* ---- pairing ------------------------------------------------------ */
 
         .pair { display: flex; flex-direction: column; gap: 12px; padding: 24px 4px; }
@@ -923,6 +938,42 @@
 
         .notif-body { white-space: normal; }
 
+        .terminal-screen {
+            min-height: 360px;
+            max-height: 58vh;
+            overflow: auto;
+            margin: 0;
+            padding: 14px;
+            border-radius: 14px;
+            background: #101418;
+            color: #d9f7df;
+            font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+        .terminal-status { margin: 8px 2px; color: var(--muted); font-size: 13px; }
+        .terminal-command { display: flex; gap: 8px; margin-top: 10px; }
+        .terminal-command input {
+            flex: 1;
+            min-width: 0;
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 11px 12px;
+            background: var(--surface);
+            color: var(--text);
+            font: 14px ui-monospace, SFMono-Regular, Consolas, monospace;
+        }
+        .terminal-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+        .terminal-controls button, .terminal-command button {
+            border: 0;
+            border-radius: 12px;
+            padding: 10px 13px;
+            background: var(--surface-2);
+            color: var(--text);
+            font-weight: 650;
+        }
+        .terminal-command button { background: var(--accent); color: white; }
+
         /* Utility classes rather than style="" attributes: the page ships a
            nonce-only style-src, which blocks inline style attributes too. */
         .wrap { white-space: normal; }
@@ -969,6 +1020,20 @@
         </div>
     </div>
 
+    <div class="overlay hidden" id="passwordOverlay">
+        <form class="confirm-dialog" id="passwordForm">
+            <div class="confirm-text">Unlock this PC</div>
+            <div class="confirm-sub">Enter this PC account's password. It is used only for this attempt.</div>
+            <input class="password-input" id="unlockPassword" type="password"
+                   autocomplete="off" maxlength="1024" aria-label="PC account password">
+            <div class="confirm-sub password-error hidden" id="passwordError" aria-live="polite"></div>
+            <div class="confirm-buttons confirm-actions">
+                <button class="cancel" id="passwordCancel" type="button">Cancel</button>
+                <button class="confirm" id="passwordSubmit" type="submit">Unlock</button>
+            </div>
+        </form>
+    </div>
+
     <script>
         const API_BASE = "/api";
         const POLL_INTERVAL = 1000;
@@ -999,6 +1064,8 @@
         let devicesList = null;
         let devicesError = "";
         let currentDeviceId = "";
+        let passwordUnlock = {enabled: false, available: false, reason: ""};
+        let terminalAccess = {enabled: false, available: false, reason: ""};
 
         // YouTube search state
         let youtubeResults = null;
@@ -1137,6 +1204,13 @@
             } catch (e) {
                 return null;
             }
+        }
+
+        function useSessionInfo(info) {
+            passwordUnlock = (info && info.password_unlock) ||
+                {enabled: false, available: false, reason: ""};
+            terminalAccess = (info && info.terminal) ||
+                {enabled: false, available: false, reason: ""};
         }
 
         async function pairSelf() {
@@ -1339,6 +1413,7 @@
             authState = "pairing";
             stopPolling();
             liveClose();
+            closeTerminal();
             if (!pairNameDraft) pairNameDraft = defaultDeviceName();
             clearError();
             renderPairing();
@@ -1382,7 +1457,15 @@
 
             authState = "ok";
             currentDeviceId = info.device_id || "";
-            if (info.kind !== "device") await pairSelf();
+            useSessionInfo(info);
+            if (info.kind !== "device") {
+                await pairSelf();
+                info = await checkSession();
+                if (info && info.authenticated) {
+                    currentDeviceId = info.device_id || currentDeviceId;
+                    useSessionInfo(info);
+                }
+            }
             openRequestedView();
             startUpdates();
         }
@@ -1394,7 +1477,7 @@
         const DEEP_LINKS = {
             input: "input:", clipboard: "clipboard:", notifs: "notifs:",
             screen: "screen:", files: "files:", audit: "audit:", servers: "servers:list",
-            health: "health:list",
+            health: "health:list", terminal: "terminal:shell",
         };
 
         function openRequestedView() {
@@ -1548,6 +1631,60 @@
             }
         }
 
+        async function submitUnlock() {
+            if (!passwordUnlock.available) {
+                showError(passwordUnlock.reason || "Password unlock is unavailable.");
+                cancelPassword();
+                return;
+            }
+            const input = document.getElementById("unlockPassword");
+            const error = document.getElementById("passwordError");
+            const submit = document.getElementById("passwordSubmit");
+            let password = input ? input.value : "";
+            if (input) input.value = "";
+            if (!password) {
+                if (error) {
+                    error.textContent = "Enter the PC account password.";
+                    error.classList.remove("hidden");
+                }
+                return;
+            }
+            let body = JSON.stringify({password});
+            password = "";
+            if (submit) submit.disabled = true;
+            if (error) error.classList.add("hidden");
+            try {
+                const request = fetch(`${API_BASE}/unlock`, {
+                    method: "POST",
+                    headers: getHeaders(),
+                    body,
+                });
+                body = "";
+                const resp = await request;
+                let result = {};
+                try { result = await resp.json(); } catch (e) {}
+                if (!resp.ok || !result.ok) {
+                    if (error) {
+                        error.textContent = result.message || "Authentication failed.";
+                        error.classList.remove("hidden");
+                    }
+                    return;
+                }
+                cancelPassword();
+                showNotice(result.message || "Unlock requested");
+                renderHoldUntil = 0;
+                lastSignature = null;
+                await updateUI();
+            } catch (e) {
+                if (error) {
+                    error.textContent = "Connection error";
+                    error.classList.remove("hidden");
+                }
+            } finally {
+                if (submit) submit.disabled = false;
+            }
+        }
+
         function updateStatus(connected) {
             const dot = document.getElementById("status");
             if (connected) {
@@ -1691,6 +1828,7 @@
             if (o.target) attrs.push(`data-target="${escapeAttr(o.target)}"`);
             if (o.action) attrs.push(`data-action="${escapeAttr(o.action)}"`);
             if (o.confirm) attrs.push('data-confirm="1"');
+            if (o.password) attrs.push('data-password="1"');
             if (o.nav) attrs.push(`data-nav="${escapeAttr(o.nav)}"`);
             if (o.category) attrs.push(`data-category="${escapeAttr(o.category)}"`);
             if (o.server) attrs.push(`data-server="${escapeAttr(o.server)}"`);
@@ -1742,6 +1880,7 @@
             if (o.target) attrs.push(`data-target="${escapeAttr(o.target)}"`);
             if (o.action) attrs.push(`data-action="${escapeAttr(o.action)}"`);
             if (o.confirm) attrs.push('data-confirm="1"');
+            if (o.password) attrs.push('data-password="1"');
             if (o.nav) attrs.push(`data-nav="${escapeAttr(o.nav)}"`);
             if (o.category) attrs.push(`data-category="${escapeAttr(o.category)}"`);
             if (o.server) attrs.push(`data-server="${escapeAttr(o.server)}"`);
@@ -1800,6 +1939,167 @@
                 aria-label="${escapeAttr(name)}">`;
             html += '</div></div>';
             return html;
+        }
+
+        // === Interactive terminal ===
+        // Output is always written with textContent. Terminal bytes are never
+        // interpreted as HTML, and commands are neither persisted nor audited.
+        let terminalSocket = null;
+        let terminalConnecting = false;
+        let terminalOutput = "";
+        let terminalState = "Disconnected";
+        const TERMINAL_OUTPUT_LIMIT = 200000;
+        const terminalDecoder = new TextDecoder("utf-8");
+
+        function isTerminalView() {
+            return navStack.length > 0 &&
+                navStack[navStack.length - 1].startsWith("terminal:");
+        }
+
+        function terminalClean(text) {
+            // A full terminal emulator is intentionally not embedded. Remove
+            // common ANSI control sequences and keep the safe, readable text.
+            return String(text)
+                .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "")
+                .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+                .replace(/\r(?!\n)/g, "\n");
+        }
+
+        function paintTerminal() {
+            const screen = document.getElementById("terminalScreen");
+            if (screen) {
+                screen.textContent = terminalOutput;
+                screen.scrollTop = screen.scrollHeight;
+            }
+            const status = document.getElementById("terminalStatus");
+            if (status) status.textContent = terminalState;
+        }
+
+        function appendTerminal(text) {
+            terminalOutput += terminalClean(text);
+            if (terminalOutput.length > TERMINAL_OUTPUT_LIMIT) {
+                terminalOutput = "[Earlier output removed]\n" +
+                    terminalOutput.slice(-TERMINAL_OUTPUT_LIMIT);
+            }
+            paintTerminal();
+        }
+
+        function closeTerminal() {
+            terminalConnecting = false;
+            const socket = terminalSocket;
+            terminalSocket = null;
+            if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
+            terminalState = "Disconnected";
+            paintTerminal();
+        }
+
+        async function connectTerminal() {
+            if (!isTerminalView() || !terminalAccess.available ||
+                    terminalConnecting || (terminalSocket &&
+                    terminalSocket.readyState <= WebSocket.OPEN)) return;
+            terminalConnecting = true;
+            terminalState = "Connecting…";
+            paintTerminal();
+            try {
+                const response = await fetch(`${API_BASE}/terminal-ticket`, {
+                    method: "POST", headers: getHeaders(), body: "{}",
+                });
+                let data = {};
+                try { data = await response.json(); } catch (e) {}
+                if (!response.ok || !data.ticket) {
+                    terminalState = data.message || "Terminal is unavailable.";
+                    paintTerminal();
+                    return;
+                }
+                if (!isTerminalView()) return;
+                const scheme = window.location.protocol === "https:" ? "wss:" : "ws:";
+                const url = `${scheme}//${window.location.host}/terminal/ws?ticket=` +
+                    encodeURIComponent(data.ticket) + "&cols=80&rows=24";
+                const socket = new WebSocket(url);
+                socket.binaryType = "arraybuffer";
+                terminalSocket = socket;
+                socket.onopen = () => {
+                    if (terminalSocket !== socket) return;
+                    terminalState = "Connected";
+                    paintTerminal();
+                    document.getElementById("terminalCommand")?.focus();
+                };
+                socket.onmessage = (event) => {
+                    if (terminalSocket !== socket) return;
+                    if (event.data instanceof ArrayBuffer) {
+                        appendTerminal(terminalDecoder.decode(
+                            new Uint8Array(event.data), {stream: true}
+                        ));
+                        return;
+                    }
+                    try {
+                        const message = JSON.parse(event.data);
+                        if (message.type === "error") {
+                            terminalState = message.message || "Terminal error";
+                            paintTerminal();
+                        }
+                    } catch (e) {}
+                };
+                socket.onerror = () => {
+                    if (terminalSocket === socket) {
+                        terminalState = "Connection failed";
+                        paintTerminal();
+                    }
+                };
+                socket.onclose = () => {
+                    if (terminalSocket !== socket) return;
+                    terminalSocket = null;
+                    terminalState = "Disconnected";
+                    paintTerminal();
+                };
+            } catch (e) {
+                terminalState = "Connection failed";
+                paintTerminal();
+            } finally {
+                terminalConnecting = false;
+            }
+        }
+
+        function sendTerminal(message) {
+            if (!terminalSocket || terminalSocket.readyState !== WebSocket.OPEN) {
+                terminalState = "Connect the terminal first.";
+                paintTerminal();
+                return false;
+            }
+            terminalSocket.send(JSON.stringify(message));
+            return true;
+        }
+
+        function submitTerminalCommand() {
+            const input = document.getElementById("terminalCommand");
+            const command = input ? input.value : "";
+            if (!command) return;
+            if (sendTerminal({type: "input", data: command + "\n"}) && input) {
+                input.value = "";
+            }
+        }
+
+        function renderTerminal(el) {
+            if (!terminalAccess.available) {
+                el.innerHTML = `<div class="empty">${escapeHtml(
+                    terminalAccess.reason || "Terminal access is unavailable."
+                )}</div>`;
+                return;
+            }
+            el.innerHTML =
+                '<pre class="terminal-screen" id="terminalScreen" aria-live="polite"></pre>' +
+                '<div class="terminal-status" id="terminalStatus"></div>' +
+                '<form class="terminal-command" id="terminalForm">' +
+                '<input id="terminalCommand" type="text" autocomplete="off" autocapitalize="off" ' +
+                'spellcheck="false" maxlength="4096" placeholder="Type a command">' +
+                '<button type="submit">Send</button></form>' +
+                '<div class="terminal-controls">' +
+                '<button type="button" id="terminalInterrupt">Ctrl+C</button>' +
+                '<button type="button" id="terminalReconnect">Reconnect</button>' +
+                '<button type="button" id="terminalClear">Clear output</button>' +
+                '<button type="button" id="terminalClose">Close terminal</button></div>';
+            paintTerminal();
+            setTimeout(connectTerminal, 0);
         }
 
         // === Rendering ===
@@ -1867,7 +2167,7 @@
         // poll must never rebuild them, or the touchpad loses its listeners
         // mid-gesture and a half-typed clipboard message is thrown away.
         const SELF_OWNED_VIEWS = ["input:", "clipboard:", "notifs:", "files:", "screen:",
-                                  "servers:", "audit:", "health:"];
+                                  "servers:", "audit:", "health:", "terminal:"];
 
         function selfOwnedView() {
             if (!navStack.length) return "";
@@ -1962,6 +2262,7 @@
             if (type === "audit") return "Security log";
             if (type === "health") return "What works";
             if (type === "input") return "Touchpad & keyboard";
+            if (type === "terminal") return "Terminal";
             if (type === "clipboard") return "Clipboard";
             if (type === "notifs") return "Notifications";
             if (type === "files") return "Files";
@@ -1975,6 +2276,7 @@
 
         function render() {
             const app = document.getElementById("app");
+            if (!isTerminalView()) closeTerminal();
             if (authState === "pairing") { renderPairing(); return; }
             app.classList.remove("no-chrome");
             lastSignature = state ? viewSignature() : null;
@@ -2035,6 +2337,8 @@
                     renderFiles(content);
                 } else if (type === "screen") {
                     renderScreenshot(content);
+                } else if (type === "terminal") {
+                    renderTerminal(content);
                 }
             }
 
@@ -2341,11 +2645,21 @@
             if (lock) {
                 html += tileHtml({icon: "🔒", label: "Lock", target: power.id, action: lock.id});
             }
+            const unlock = findAction(power, "unlock");
+            if (unlock && passwordUnlock.available) {
+                html += tileHtml({
+                    icon: "🔓", label: "Unlock", target: power.id,
+                    action: unlock.id, password: true,
+                });
+            }
 
             html += tileHtml({icon: "▶", label: "YouTube", nav: "youtube:search"});
             // The touchpad is the one screen people reach for mid-task, so it
             // gets a tile rather than living only under System.
             html += tileHtml({icon: "🖱", label: "Touchpad", nav: "input:touchpad"});
+            if (terminalAccess.available) {
+                html += tileHtml({icon: "›_", label: "Terminal", nav: "terminal:shell"});
+            }
 
             if (targets("streaming").length) {
                 html += tileHtml({icon: "📺", label: "Streaming", category: "streaming"});
@@ -2589,6 +2903,10 @@
             html += sectionHtml("Remote control", '<div class="card">' +
                 rowHtml({icon: "🖱", title: "Touchpad & keyboard",
                          sub: "Move the pointer, type, present", nav: "input:touchpad", chevron: true}) +
+                (terminalAccess.available ? rowHtml({
+                    icon: "›_", title: "Terminal", sub: "Interactive shell on this PC",
+                    nav: "terminal:shell", chevron: true,
+                }) : "") +
                 rowHtml({icon: "📋", title: "Clipboard",
                          sub: "Copy text between phone and PC", nav: "clipboard:view", chevron: true}) +
                 rowHtml({icon: "🔔", title: "Notifications",
@@ -2649,14 +2967,16 @@
             if (power) {
                 let tiles = "";
                 (power.actions || []).forEach(a => {
+                    if (a.kind === "password" && !passwordUnlock.available) return;
                     const icons = {
-                        lock: "🔒", suspend: "💤",
+                        lock: "🔒", unlock: "🔓", suspend: "💤",
                         restart: "↻", shutdown: "⏻",
                     };
                     tiles += tileHtml({
                         icon: icons[a.id] || "⚙", label: a.label,
                         target: power.id, action: a.id,
                         confirm: a.kind === "confirm", danger: a.kind === "confirm",
+                        password: a.kind === "password",
                     });
                 });
                 html += sectionHtml("Power", `<div class="tiles">${tiles}</div>`,
@@ -2729,7 +3049,9 @@
                 html += `<div class="card">${sliders.map(a => sliderHtml(target, a)).join("")}</div>`;
             }
 
-            const buttons = (target.actions || []).filter(a => a && a.kind !== "slider");
+            const buttons = (target.actions || []).filter(a =>
+                a && a.kind !== "slider" &&
+                (a.kind !== "password" || passwordUnlock.available));
             if (buttons.length) {
                 html += sliders.length ? '<div class="section"></div>' : "";
                 html += '<div class="actions">';
@@ -2737,7 +3059,9 @@
                     const danger = action.kind === "confirm";
                     html += `<button class="abtn${danger ? " danger" : ""}"` +
                         ` data-target="${escapeAttr(target.id)}" data-action="${escapeAttr(action.id)}"` +
-                        `${danger ? ' data-confirm="1"' : ""}>${escapeHtml(action.label)}</button>`;
+                        `${danger ? ' data-confirm="1"' : ""}` +
+                        `${action.kind === "password" ? ' data-password="1"' : ""}>` +
+                        `${escapeHtml(action.label)}</button>`;
                 });
                 html += '</div>';
             }
@@ -2911,6 +3235,8 @@
             if (!code) { pairError = "Enter the code shown on the PC."; renderPairing(); return; }
             const ok = await submitPairing(code, pairNameDraft.trim() || defaultDeviceName());
             if (ok) {
+                const info = await checkSession();
+                if (info && info.authenticated) useSessionInfo(info);
                 devicesList = null;
                 navTop();
                 startUpdates();
@@ -3234,8 +3560,13 @@
             return action ? action.label : "";
         }
 
-        function handleAction(targetId, actionId, isConfirm) {
+        function handleAction(targetId, actionId, isConfirm, isPassword) {
             buzz(8);
+            const action = findAction(findTarget(targetId), actionId);
+            if (isPassword || (action && action.kind === "password")) {
+                openPassword();
+                return;
+            }
             if (isConfirm) {
                 currentConfirm = {targetId, actionId};
                 // "Confirm this action?" gave no way to tell Close from a
@@ -3281,6 +3612,28 @@
             document.getElementById("confirmOverlay").classList.add("hidden");
         }
 
+        function openPassword() {
+            if (!passwordUnlock.available) {
+                showError(passwordUnlock.reason || "Password unlock is unavailable.");
+                return;
+            }
+            const input = document.getElementById("unlockPassword");
+            const error = document.getElementById("passwordError");
+            if (input) input.value = "";
+            if (error) {
+                error.textContent = "";
+                error.classList.add("hidden");
+            }
+            document.getElementById("passwordOverlay").classList.remove("hidden");
+            setTimeout(() => { if (input) input.focus(); }, 0);
+        }
+
+        function cancelPassword() {
+            const input = document.getElementById("unlockPassword");
+            if (input) input.value = "";
+            document.getElementById("passwordOverlay").classList.add("hidden");
+        }
+
         function setSearchValue(id, value) {
             const input = document.getElementById(id);
             if (input) input.value = value;
@@ -3319,6 +3672,14 @@
 
             document.getElementById("confirmCancel").addEventListener("click", cancelConfirm);
             document.getElementById("confirmOk").addEventListener("click", doConfirm);
+            document.getElementById("passwordCancel").addEventListener("click", cancelPassword);
+            document.getElementById("passwordForm").addEventListener("submit", (ev) => {
+                ev.preventDefault();
+                submitUnlock();
+            });
+            document.getElementById("passwordOverlay").addEventListener("click", (ev) => {
+                if (ev.target.id === "passwordOverlay") cancelPassword();
+            });
             document.getElementById("backBtn").addEventListener("click", navPop);
 
             document.getElementById("tabbar").addEventListener("click", (ev) => {
@@ -3354,6 +3715,25 @@
                 }
                 if (ev.target.closest("#auditRefresh")) { fetchAudit(); return; }
                 if (ev.target.closest("#healthRefresh")) { fetchHealth(); return; }
+                if (ev.target.closest("#terminalInterrupt")) {
+                    sendTerminal({type: "interrupt"});
+                    return;
+                }
+                if (ev.target.closest("#terminalReconnect")) {
+                    closeTerminal();
+                    connectTerminal();
+                    return;
+                }
+                if (ev.target.closest("#terminalClear")) {
+                    terminalOutput = "";
+                    paintTerminal();
+                    return;
+                }
+                if (ev.target.closest("#terminalClose")) {
+                    closeTerminal();
+                    navPop();
+                    return;
+                }
                 if (ev.target.closest("#serverAdd")) {
                     const name = document.getElementById("serverName");
                     const url = document.getElementById("serverUrl");
@@ -3464,7 +3844,8 @@
                 if (action && action.tagName !== "INPUT" && action.dataset.target) {
                     if (ev.currentTarget.id === "sheetBody") closeSheet();
                     handleAction(action.dataset.target, action.dataset.action,
-                                 action.dataset.confirm === "1");
+                                 action.dataset.confirm === "1",
+                                 action.dataset.password === "1");
                     return;
                 }
 
@@ -3480,6 +3861,11 @@
 
             content.addEventListener("click", clickHandler);
             document.getElementById("sheetBody").addEventListener("click", clickHandler);
+            content.addEventListener("submit", (ev) => {
+                if (ev.target.id !== "terminalForm") return;
+                ev.preventDefault();
+                submitTerminalCommand();
+            });
 
             // Long-press on Android raises contextmenu. A notification row
             // already carries Dismiss, and a second button would leave neither
@@ -3538,7 +3924,9 @@
 
             document.addEventListener("keydown", (ev) => {
                 if (ev.key !== "Escape") return;
-                if (!document.getElementById("confirmOverlay").classList.contains("hidden")) {
+                if (!document.getElementById("passwordOverlay").classList.contains("hidden")) {
+                    cancelPassword();
+                } else if (!document.getElementById("confirmOverlay").classList.contains("hidden")) {
                     cancelConfirm();
                 } else if (!document.getElementById("sheetOverlay").classList.contains("hidden")) {
                     closeSheet();
@@ -4664,6 +5052,7 @@
         // limiter its own lockout.
         initAuth();
         bindDelegatedHandlers();
+        window.addEventListener("pagehide", closeTerminal);
         render();
         bootstrap().then(deliverShare);
         registerWorker();

@@ -620,6 +620,21 @@ def cmd_serve(args):
     # be able to reach the port directly; the tunnel is what carries the rest of
     # the world in, and it arrives over 127.0.0.1.
     remote_mode = args.remote or args.tunnel or bool(args.tunnel_name)
+    if args.allow_password_unlock:
+        from vt.pam_unlock import readiness
+
+        ready, reason = readiness()
+        if not ready:
+            print(f"✗ {reason}")
+            sys.exit(1)
+        if not (args.tls or args.trust_proxy or remote_mode):
+            print("✗ Password unlock requires HTTPS.")
+            print("  Use --tls, --tunnel, --tunnel-name, or a trusted loopback proxy.")
+            sys.exit(1)
+    if args.allow_terminal and not (args.tls or args.trust_proxy or remote_mode):
+        print("✗ Terminal access requires HTTPS.")
+        print("  Use --tls, --tunnel, --tunnel-name, or a trusted loopback proxy.")
+        sys.exit(1)
 
     # Determine host
     host = args.host
@@ -652,6 +667,8 @@ def cmd_serve(args):
         tunnel_name=args.tunnel_name or "",
         pair_on_start=args.pair,
         tls=getattr(args, "tls", False),
+        allow_password_unlock=args.allow_password_unlock,
+        allow_terminal=args.allow_terminal,
     )
 
 
@@ -981,10 +998,27 @@ def cmd_install_service(args):
     """Install the systemd user unit that starts the server at login."""
     from vt import service
 
+    if args.allow_password_unlock:
+        from vt.pam_unlock import readiness
+
+        ready, reason = readiness()
+        if not ready:
+            print(f"✗ {reason}")
+            sys.exit(1)
+        if not (args.tls or args.tunnel_name):
+            print("✗ Password unlock in the service requires --tls or --tunnel-name.")
+            sys.exit(1)
+    if args.allow_terminal and not (args.tls or args.tunnel_name):
+        print("✗ Terminal access in the service requires --tls or --tunnel-name.")
+        sys.exit(1)
+
     result = service.install(
         port=args.port,
         tunnel_name=args.tunnel_name,
         host=args.host,
+        tls=args.tls,
+        allow_password_unlock=args.allow_password_unlock,
+        allow_terminal=args.allow_terminal,
         start=not args.no_start,
     )
     if not result["ok"]:
@@ -1107,6 +1141,16 @@ def main():
     serve_parser.add_argument(
         "--pair", action="store_true", help="Print a pairing code and QR at startup"
     )
+    serve_parser.add_argument(
+        "--allow-password-unlock", action="store_true",
+        help=("Allow paired full-access devices to unlock over verified HTTPS "
+              "after authenticating through GNOME's PAM policy"),
+    )
+    serve_parser.add_argument(
+        "--allow-terminal", action="store_true",
+        help=("Allow paired full-access devices to open an interactive shell "
+              "over verified HTTPS"),
+    )
 
     # pair
     pair_parser = subparsers.add_parser("pair", help="Issue a one-time device pairing code")
@@ -1196,6 +1240,18 @@ def main():
     svc_parser.add_argument(
         "--tunnel-name", default="",
         help="Run a named Cloudflare tunnel, so the URL survives a restart",
+    )
+    svc_parser.add_argument(
+        "--tls", action="store_true",
+        help="Serve HTTPS on the LAN with this PC's own certificate",
+    )
+    svc_parser.add_argument(
+        "--allow-password-unlock", action="store_true",
+        help="Enable PAM-authenticated unlock (requires --tls or --tunnel-name)",
+    )
+    svc_parser.add_argument(
+        "--allow-terminal", action="store_true",
+        help="Enable interactive terminal access (requires --tls or --tunnel-name)",
     )
     svc_parser.add_argument(
         "--no-start", action="store_true", help="Install and enable it, but do not start it now"

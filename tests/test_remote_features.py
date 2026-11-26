@@ -429,6 +429,17 @@ def test_expected_methods_match_the_shipped_extension():
     assert declared == set(shell.EXPECTED_METHODS)
 
 
+def test_extension_encodes_unicode_keyvals_without_a_missing_clutter_api():
+    """GNOME Shell has no Clutter.unicode_to_keyval; calling it broke all typing."""
+    from pathlib import Path
+
+    source = Path(__file__).resolve().parents[1] / "gnome-extension" / "gnomespeak@local" / "extension.js"
+    text = source.read_text()
+    assert "Clutter.unicode_to_keyval(" not in text
+    assert "0x01000000 + codepoint" in text
+    assert "const keyval = unicodeKeyval(chars[index])" in text
+
+
 # --- extension install state ------------------------------------------------
 # The bus can only say "nobody is answering". These cover the three ways that
 # happens, because two of them are fixable and one of them was self-inflicted.
@@ -600,4 +611,3 @@ def test_open_in_desktop_missing_opener(tmp_path, monkeypatch):
     result = transfer.open_in_desktop(txt)
     assert result["ok"] is False
     assert "Neither gio nor xdg-open found" in result["message"]
-

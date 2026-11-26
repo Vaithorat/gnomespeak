@@ -7,6 +7,7 @@ prove the ticket is the only way in.
 """
 
 import asyncio
+import threading
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -281,6 +282,55 @@ async def test_pointer_input_rides_the_socket(client, monkeypatch):
 
     assert calls[0][0] == "move"
     assert reply["type"] == "input_result" and reply["id"] == 7
+
+
+async def test_pointer_updates_coalesce_while_dbus_is_busy(client, monkeypatch):
+    """A gesture leaves at most one current call and one combined pending call."""
+    calls = []
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_execute(op, data):
+        calls.append((op, dict(data)))
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(timeout=5)
+        return {"ok": True}
+
+    import vt.sources.remote_input as remote_input
+    monkeypatch.setattr(remote_input, "execute", slow_execute)
+
+    ticket = (await (await client.post(
+        "/api/ws-ticket", headers={"X-VT-Token": "test-token"}
+    )).json())["ticket"]
+
+    async with client.ws_connect(f"/ws?ticket={ticket}") as ws:
+        await ws.receive_json()
+        await ws.send_json({
+            "type": "input", "op": "move", "dx": 1, "dy": 2, "id": 1,
+        })
+        assert await asyncio.to_thread(started.wait, 5)
+
+        for _ in range(10):
+            await ws.send_json({"type": "input", "op": "move", "dx": 3, "dy": -1})
+        await ws.send_json({
+            "type": "input", "op": "move", "dx": 4, "dy": 5, "id": 2,
+        })
+        # Pong proves the socket loop consumed every motion message while the
+        # first worker call was blocked, so they must now be one pending bucket.
+        await ws.send_json({"type": "ping"})
+        assert (await asyncio.wait_for(ws.receive_json(), timeout=5))["type"] == "pong"
+
+        release.set()
+        replies = [
+            await asyncio.wait_for(ws.receive_json(), timeout=5),
+            await asyncio.wait_for(ws.receive_json(), timeout=5),
+        ]
+
+    assert [call[0] for call in calls] == ["move", "move"]
+    assert calls[0][1] == {"op": "move", "dx": 1, "dy": 2}
+    assert calls[1][1] == {"op": "move", "dx": 34, "dy": -5}
+    assert [reply["id"] for reply in replies] == [1, 2]
 
 
 async def test_typing_over_the_socket_is_audited(client, monkeypatch):

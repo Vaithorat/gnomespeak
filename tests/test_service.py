@@ -50,6 +50,16 @@ def test_the_unit_carries_the_port_and_the_tunnel_name():
     assert "--tunnel-name home" in text
 
 
+def test_the_unit_propagates_secure_password_unlock_flags():
+    text = service.unit_text(
+        tls=True, allow_password_unlock=True, allow_terminal=True
+    )
+    assert "--tls" in text
+    assert "--allow-password-unlock" in text
+    assert "--allow-terminal" in text
+    assert "--require-pairing" in text
+
+
 def test_the_unit_runs_an_absolute_path(monkeypatch):
     """The shell that installed it is long gone by the next login."""
     monkeypatch.setattr(service.shutil, "which", lambda name: "/usr/local/bin/vt")
@@ -73,6 +83,14 @@ def test_install_writes_enables_and_starts(systemd):
 def test_install_can_skip_starting(systemd):
     service.install(start=False)
     assert not any(call[:1] == ["restart"] for call in systemd)
+
+
+def test_install_writes_secure_password_unlock_flags(systemd):
+    service.install(tls=True, allow_password_unlock=True, allow_terminal=True)
+    text = service.unit_path().read_text()
+    assert "--tls" in text
+    assert "--allow-password-unlock" in text
+    assert "--allow-terminal" in text
 
 
 def test_install_reports_a_desktop_that_never_reaches_the_target(tmp_path, monkeypatch):

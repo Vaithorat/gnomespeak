@@ -95,6 +95,22 @@ const MAX_TYPE_CHARS = 2000;
 // sends pixels of thumb travel.
 const SCROLL_PIXELS_PER_NOTCH = 40;
 
+function unicodeKeyval(character) {
+  const codepoint = character.codePointAt(0);
+  if (codepoint === 0x09) return Clutter.KEY_Tab;
+  if (codepoint === 0x0a || codepoint === 0x0d) return Clutter.KEY_Return;
+  // X11 keysyms use the Unicode value directly for Latin-1 and mark every
+  // other Unicode codepoint with 0x01000000. GNOME Shell does not expose
+  // gdk_unicode_to_keyval, and Clutter.unicode_to_keyval does not exist.
+  if ((codepoint >= 0x20 && codepoint <= 0x7e) ||
+      (codepoint >= 0xa0 && codepoint <= 0xff))
+    return codepoint;
+  if (codepoint >= 0x100 && codepoint <= 0x10ffff &&
+      !(codepoint >= 0xd800 && codepoint <= 0xdfff))
+    return 0x01000000 + codepoint;
+  return 0;
+}
+
 const MODIFIERS = {
   alt: Clutter.KEY_Alt_L,
   ctrl: Clutter.KEY_Control_L,
@@ -325,7 +341,7 @@ class VoiceTalkDBusImpl {
   }
 
   /* Type a literal string into whatever has focus, one character at a time.
-     Unicode goes through unicode_to_keyval, so an em dash or an accented
+     Unicode goes through its X11 keysym encoding, so an em dash or an accented
      letter arrives as itself rather than as the ASCII the phone's keyboard
      would have had to fall back to. */
   TypeText(text) {
@@ -337,7 +353,7 @@ class VoiceTalkDBusImpl {
     if (index >= chars.length) return;
     const source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, TYPE_GAP_MS, () => {
       this._timeouts.delete(source);
-      const keyval = Clutter.unicode_to_keyval(chars[index].codePointAt(0));
+      const keyval = unicodeKeyval(chars[index]);
       if (keyval) {
         const vd = this._keyboard();
         const t = this._now();

@@ -294,6 +294,7 @@ def test_shutdown_and_restart_require_confirmation(monkeypatch):
     """A mis-heard word must not be able to take the machine down."""
     monkeypatch.setattr(system, "battery_summary", lambda: "")
     monkeypatch.setattr(system, "_brightness", lambda: -1)
+    monkeypatch.setattr(system, "screen_locked", lambda: False)
     _settings(monkeypatch)
 
     power = system.get_system_targets()[0]
@@ -301,6 +302,105 @@ def test_shutdown_and_restart_require_confirmation(monkeypatch):
     assert kinds["restart"] == "confirm"
     assert kinds["shutdown"] == "confirm"
     assert kinds["lock"] == "button"
+
+
+def test_power_action_changes_to_password_unlock_while_locked(monkeypatch):
+    monkeypatch.setattr(system, "battery_summary", lambda: "")
+    monkeypatch.setattr(system, "_brightness", lambda: -1)
+    monkeypatch.setattr(system, "screen_locked", lambda: True)
+    _settings(monkeypatch)
+
+    power = system.get_system_targets()[0]
+    actions = {a.id: a for a in power.actions}
+    assert "lock" not in actions
+    assert actions["unlock"].kind == "password"
+
+
+def test_generic_power_dispatch_cannot_unlock():
+    result = system.execute("power", "unlock", None)
+    assert result["ok"] is False
+    assert "Unknown power action" in result["message"]
+
+
+def test_unlock_prefers_the_gnome_screensaver(monkeypatch):
+    calls = []
+
+    class ScreenSaver:
+        def SetActive(self, active, timeout=None):
+            calls.append((active, timeout))
+
+    screen_saver = ScreenSaver()
+    fake_dbus = type("FakeDbus", (), {
+        "SessionBus": lambda: type("Bus", (), {
+            "get_object": lambda self, *a, **k: object(),
+        })(),
+        "Interface": lambda obj, iface: screen_saver,
+        "Boolean": lambda value: value,
+    })
+    monkeypatch.setattr(system, "dbus", fake_dbus)
+
+    result = system.request_unlock()
+    assert result == {"ok": True, "message": "Unlock requested"}
+    assert calls == [(False, 5)]
+
+
+def test_unlock_falls_back_to_explicit_logind_session(monkeypatch):
+    calls = []
+
+    class ScreenSaver:
+        def SetActive(self, active, timeout=None):
+            raise RuntimeError("not GNOME")
+
+    class LoginManager:
+        def UnlockSession(self, session_id, timeout=None):
+            calls.append((session_id, timeout))
+
+    screen_saver = ScreenSaver()
+    login_manager = LoginManager()
+    fake_dbus = type("FakeDbus", (), {
+        "SessionBus": lambda: type("SessionBus", (), {
+            "get_object": lambda self, *a, **k: "screensaver",
+        })(),
+        "SystemBus": lambda: type("SystemBus", (), {
+            "get_object": lambda self, *a, **k: "login1",
+        })(),
+        "Interface": lambda obj, iface: (
+            screen_saver if iface == system.SCREENSAVER_IFACE else login_manager
+        ),
+        "Boolean": lambda value: value,
+        "String": lambda value: value,
+    })
+    monkeypatch.setattr(system, "dbus", fake_dbus)
+    monkeypatch.setattr(
+        system,
+        "_login1_graphical_session",
+        lambda: {"id": "7", "path": "/session/7", "props": {}},
+    )
+
+    result = system.request_unlock()
+    assert result["ok"] is True
+    assert calls == [("7", 5)]
+
+
+def test_unlock_loginctl_fallback_uses_selected_session(monkeypatch):
+    calls = []
+    monkeypatch.setattr(system, "dbus", None)
+    monkeypatch.setattr(
+        system,
+        "_loginctl_graphical_session",
+        lambda: {"id": "9", "path": "", "props": {}},
+    )
+    monkeypatch.setattr(
+        system.subprocess,
+        "run",
+        lambda argv, **kwargs: (
+            calls.append(argv) or type("Result", (), {"returncode": 0})()
+        ),
+    )
+
+    result = system.request_unlock()
+    assert result["ok"] is True
+    assert calls == [["loginctl", "unlock-session", "9"]]
 
 
 def test_brightness_slider_needs_a_value(monkeypatch):

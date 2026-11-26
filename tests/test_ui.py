@@ -179,6 +179,24 @@ def test_home_progress_is_painted_not_rebuilt(rendered_home):
     assert "progress-fill" in rendered_home
 
 
+def test_terminal_quick_action_only_appears_when_session_is_eligible():
+    available = _render("terminal")
+    hidden = _render("terminal-hidden")
+
+    assert 'data-nav="terminal:shell"' in available
+    assert ">Terminal<" in available
+    assert 'data-nav="terminal:shell"' not in hidden
+
+
+def test_terminal_uses_dedicated_ticket_and_safe_text_output():
+    source = UI.read_text()
+
+    assert "/terminal-ticket" in source
+    assert "/terminal/ws?ticket=" in source
+    assert "screen.textContent = terminalOutput" in source
+    assert "terminalHistory" not in source
+
+
 def test_home_escapes_player_metadata(rendered_home):
     from html.parser import HTMLParser
 
@@ -191,6 +209,31 @@ def test_home_escapes_player_metadata(rendered_home):
     Collector().feed(rendered_home)
     assert "img" not in tags
     assert "&lt;img src=x onerror=alert(1)&gt;" in rendered_home
+
+
+# --- password-protected unlock ----------------------------------------------
+
+def test_eligible_unlock_is_a_password_action():
+    rendered = _render("unlock")
+    assert 'data-action="unlock"' in rendered
+    assert 'data-password="1"' in rendered
+    assert "Unlock" in rendered
+
+
+def test_ineligible_unlock_is_not_rendered():
+    rendered = _render("unlock-hidden")
+    assert 'data-action="unlock"' not in rendered
+    assert "Unlock screen" not in rendered
+
+
+def test_unlock_uses_a_dedicated_password_endpoint_and_modal():
+    source = UI.read_text()
+    assert 'id="passwordOverlay"' in source
+    assert 'id="unlockPassword"' in source
+    assert 'type="password"' in source
+    assert "`${API_BASE}/unlock`" in source
+    assert "let body = JSON.stringify({password});" in source
+    assert 'body = "";' in source
 
 
 # --- notifications and touchpad ---------------------------------------------

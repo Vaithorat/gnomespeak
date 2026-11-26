@@ -10,7 +10,7 @@ class Action:
     """An action the user can invoke on a target."""
     id: str                              # e.g. "play_pause"
     label: str                           # e.g. "Pause" (reflects current state)
-    kind: str = "button"                 # "button" | "slider" | "confirm"
+    kind: str = "button"                 # button | slider | confirm | password
     value: Optional[float] = None        # for sliders: current value [0..1]
 
     def to_dict(self) -> dict[str, Any]:

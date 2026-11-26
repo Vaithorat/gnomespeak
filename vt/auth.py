@@ -38,6 +38,7 @@ CAPABILITIES = (
     "system",      # brightness, night light, theme, do-not-disturb, timers
     "power",       # lock, suspend, restart, shut down
     "input",       # pointer, typing, key chords
+    "terminal",    # interactive shell access (full account-level execution)
     "files",       # uploads, downloads, opening a file on the PC
     "clipboard",   # reading and writing the PC's clipboard
     "notifications",  # reading the PC's notifications, dismissing, muting

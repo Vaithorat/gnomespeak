@@ -58,13 +58,23 @@ def vt_executable() -> str:
     return f"{sys.executable} -m vt"
 
 
-def exec_start(*, port: int = 8765, tunnel_name: str = "", host: str = "") -> str:
+def exec_start(
+    *, port: int = 8765, tunnel_name: str = "", host: str = "",
+    tls: bool = False, allow_password_unlock: bool = False,
+    allow_terminal: bool = False,
+) -> str:
     """The ExecStart line for the requested shape of server."""
     command = f"{vt_executable()} serve --port {port}"
     if host:
         command += f" --host {host}"
     if tunnel_name:
         command += f" --tunnel-name {tunnel_name}"
+    if tls:
+        command += " --tls"
+    if allow_password_unlock:
+        command += " --allow-password-unlock"
+    if allow_terminal:
+        command += " --allow-terminal"
     # Nothing on the terminal to read, so the token cannot be a way in. Pairing
     # works from any network and survives restarts, which a fresh random token
     # printed to the journal does not.
@@ -72,7 +82,19 @@ def exec_start(*, port: int = 8765, tunnel_name: str = "", host: str = "") -> st
     return command
 
 
-def unit_text(*, port: int = 8765, tunnel_name: str = "", host: str = "") -> str:
+def unit_text(
+    *, port: int = 8765, tunnel_name: str = "", host: str = "",
+    tls: bool = False, allow_password_unlock: bool = False,
+    allow_terminal: bool = False,
+) -> str:
+    command = exec_start(
+        port=port,
+        tunnel_name=tunnel_name,
+        host=host,
+        tls=tls,
+        allow_password_unlock=allow_password_unlock,
+        allow_terminal=allow_terminal,
+    )
     return f"""[Unit]
 Description=GnomeSpeak remote control
 Documentation=https://github.com/Vaithorat/gnomespeak
@@ -81,7 +103,7 @@ PartOf={SESSION_TARGET}
 
 [Service]
 Type=simple
-ExecStart={exec_start(port=port, tunnel_name=tunnel_name, host=host)}
+ExecStart={command}
 Restart=on-failure
 RestartSec=3
 # The server talks to the session bus, PipeWire and the Shell extension, all of
@@ -160,7 +182,11 @@ def session_target_active() -> bool:
     return bool(result and result.stdout.strip() == "active")
 
 
-def install(*, port: int = 8765, tunnel_name: str = "", host: str = "", start: bool = True) -> dict:
+def install(
+    *, port: int = 8765, tunnel_name: str = "", host: str = "",
+    tls: bool = False, allow_password_unlock: bool = False,
+    allow_terminal: bool = False, start: bool = True,
+) -> dict:
     """Write, enable and (by default) start the unit. Returns a result dict."""
     if not is_available():
         return {"ok": False, "message": "No systemd user manager here — nothing to install into."}
@@ -168,7 +194,11 @@ def install(*, port: int = 8765, tunnel_name: str = "", host: str = "", start: b
     directory = unit_dir()
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        unit_path().write_text(unit_text(port=port, tunnel_name=tunnel_name, host=host))
+        unit_path().write_text(unit_text(
+            port=port, tunnel_name=tunnel_name, host=host, tls=tls,
+            allow_password_unlock=allow_password_unlock,
+            allow_terminal=allow_terminal,
+        ))
     except OSError as e:
         return {"ok": False, "message": f"Could not write {unit_path()}: {e}"}
 

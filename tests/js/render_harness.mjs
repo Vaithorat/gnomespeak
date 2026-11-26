@@ -3,7 +3,8 @@
    than by reading the source.
 
    argv[3] picks the view: "category" (default), "installed", "youtube",
-   "home", "notifications" or "touchpad". */
+   "home", "unlock", "unlock-hidden", "terminal", "terminal-hidden",
+   "notifications" or "touchpad". */
 
 import fs from "node:fs";
 import vm from "node:vm";
@@ -55,6 +56,7 @@ const sandbox = {
   },
   URL: globalThis.URL,
   URLSearchParams: globalThis.URLSearchParams,
+  TextDecoder: globalThis.TextDecoder,
   fetch: async () => ({ ok: true, json: async () => ({ targets: [] }) }),
   setInterval: () => 0,
   setTimeout: () => 0,
@@ -70,6 +72,8 @@ vm.runInContext(script + "\n;globalThis.__renderCategory = renderCategory;" +
   "globalThis.__renderHome = renderHome;" +
   "globalThis.__signature = () => viewSignature();" +
   "globalThis.__state = (s) => { state = s; };" +
+  "globalThis.__passwordUnlock = (v) => { passwordUnlock = v; };" +
+  "globalThis.__terminalAccess = (v) => { terminalAccess = v; };" +
   "globalThis.__rowsOf = (el) => el.innerHTML;" +
   "globalThis.__renderNotifList = renderNotifList;" +
   "globalThis.__setNotifs = (n) => { notifs = n; };" +
@@ -226,6 +230,43 @@ if (mode === "home") {
         ],
       },
     ],
+  });
+  const out = el("out");
+  sandbox.__renderHome(out);
+  console.log(nodes.homeResults.innerHTML);
+}
+
+if (mode === "unlock" || mode === "unlock-hidden") {
+  sandbox.__state({
+    targets: [
+      {
+        id: "system:power",
+        kind: "system",
+        title: "Power",
+        icon: "⏻",
+        status: "ready",
+        actions: [
+          { id: "unlock", label: "Unlock screen", kind: "password" },
+        ],
+      },
+    ],
+  });
+  sandbox.__passwordUnlock({
+    enabled: true,
+    available: mode === "unlock",
+    reason: mode === "unlock" ? "" : "Password unlock requires HTTPS.",
+  });
+  const out = el("out");
+  sandbox.__renderHome(out);
+  console.log(nodes.homeResults.innerHTML);
+}
+
+if (mode === "terminal" || mode === "terminal-hidden") {
+  sandbox.__state({targets: []});
+  sandbox.__terminalAccess({
+    enabled: true,
+    available: mode === "terminal",
+    reason: mode === "terminal" ? "" : "Terminal access requires HTTPS.",
   });
   const out = el("out");
   sandbox.__renderHome(out);
